@@ -1,0 +1,21 @@
+{
+  "name": "occt-shape-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OCCT Web Shape Viewer - STEP/BREP file viewer using OpenCascade.js and Three.js",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "opencascade.js": "^1.1.1",
+    "three": "^0.183.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.183.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.1"
+  }
+}
