@@ -48,6 +48,7 @@ export class TopoTree {
     this.parentMap.clear()
     this.nodeMap.clear()
     this.breadcrumbEl.innerHTML = ''
+    this.selectedEl = null
 
     this.buildMaps(tree, null)
     this.treeEl.appendChild(this.createNodeEl(tree))
@@ -80,8 +81,11 @@ export class TopoTree {
 
   private getAncestors(node: TopoNode): TopoNode[] {
     const path: TopoNode[] = []
+    const visited = new Set<number>()
     let current: TopoNode | null | undefined = node
     while (current) {
+      if (visited.has(current.shapeIndex)) break
+      visited.add(current.shapeIndex)
       path.unshift(current)
       current = this.parentMap.get(current.shapeIndex) ?? null
     }
@@ -107,7 +111,9 @@ export class TopoTree {
       if (i === path.length - 1) crumb.classList.add('active')
 
       const icon = TYPE_ICONS[ancestor.type] || '?'
-      crumb.textContent = `${icon} ${ancestor.type}_${ancestor.id}`
+      const label = `${icon} ${ancestor.type}_${ancestor.id}`
+      crumb.textContent = label
+      crumb.title = label
 
       crumb.addEventListener('click', (e) => {
         e.stopPropagation()
@@ -125,6 +131,7 @@ export class TopoTree {
 
       this.breadcrumbEl.appendChild(crumb)
     }
+    this.breadcrumbEl.scrollLeft = this.breadcrumbEl.scrollWidth
   }
 
   private createNodeEl(node: TopoNode): HTMLElement {
