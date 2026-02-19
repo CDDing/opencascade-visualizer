@@ -20,6 +20,22 @@ export class Viewer {
   private readonly HIGHLIGHT_EMISSIVE = new THREE.Color(0x112244)
   private readonly DEFAULT_VERTEX_COLOR = new THREE.Color(0x8899aa)
   private highlightedVertexRanges: [number, number][] = []
+  private outlineObjects: THREE.LineSegments[] = []
+  private readonly OUTLINE_MATERIAL = new THREE.LineBasicMaterial({
+    color: 0x44aaff, depthTest: false, transparent: true, opacity: 0.8, linewidth: 1,
+  })
+
+  // WASD camera movement
+  private keysPressed = new Set<string>()
+  private moveSpeed = 1
+
+  // Smooth camera animation
+  private animating = false
+  private animStart = new THREE.Vector3()
+  private animEnd = new THREE.Vector3()
+  private animTargetStart = new THREE.Vector3()
+  private animTargetEnd = new THREE.Vector3()
+  private animProgress = 0
 
   constructor(container: HTMLElement) {
     this.container = container
@@ -58,6 +74,8 @@ export class Viewer {
     // Events
     window.addEventListener('resize', () => this.onResize())
     container.addEventListener('click', (e) => this.onClick(e))
+    window.addEventListener('keydown', (e) => this.keysPressed.add(e.key.toLowerCase()))
+    window.addEventListener('keyup', (e) => this.keysPressed.delete(e.key.toLowerCase()))
 
     this.animate()
   }
@@ -80,7 +98,7 @@ export class Viewer {
     if (!this.currentMeshes) return
     const indexSet = new Set(indices)
 
-    // Merged mesh: use vertex colors
+    // Merged mesh: vertex colors + outline
     if (this.currentMeshes.mergedMesh && this.currentMeshes.shapeVertexRanges) {
       const colorAttr = this.currentMeshes.mergedMesh.geometry.getAttribute('color') as THREE.BufferAttribute
       const ranges = this.currentMeshes.shapeVertexRanges
@@ -94,6 +112,9 @@ export class Viewer {
         this.highlightedVertexRanges.push(range)
       }
       colorAttr.needsUpdate = true
+
+      // Build outline for selected shapes
+      this.buildOutlineForShapes(indexSet)
       return
     }
 
@@ -104,6 +125,13 @@ export class Viewer {
         mat.emissive.copy(this.HIGHLIGHT_EMISSIVE)
         mat.color.copy(this.HIGHLIGHT_COLOR)
         this.highlightedObjects.push(mesh)
+
+        // Outline for per-face mode
+        const edges = new THREE.EdgesGeometry(mesh.geometry, 30)
+        const outline = new THREE.LineSegments(edges, this.OUTLINE_MATERIAL)
+        outline.renderOrder = 999
+        this.scene.add(outline)
+        this.outlineObjects.push(outline)
       }
     }
 
@@ -124,7 +152,67 @@ export class Viewer {
     }
   }
 
+  private buildOutlineForShapes(shapeIndices: Set<number>): void {
+    if (!this.currentMeshes?.mergedMesh || !this.currentMeshes.triToShape) return
+    if (!this.currentMeshes.shapeVertexRanges) return
+
+    const mergedGeom = this.currentMeshes.mergedMesh.geometry
+    const posAttr = mergedGeom.getAttribute('position') as THREE.BufferAttribute
+    const indexAttr = mergedGeom.getIndex()
+    if (!indexAttr) return
+
+    const triToShape = this.currentMeshes.triToShape
+    const ranges = this.currentMeshes.shapeVertexRanges
+
+    // Collect triangles for selected shapes, grouped by shapeIndex
+    for (const shapeIdx of shapeIndices) {
+      const range = ranges.get(shapeIdx)
+      if (!range) continue
+      const [vertStart, vertCount] = range
+
+      // Extract positions for this shape
+      const positions = new Float32Array(vertCount * 3)
+      for (let v = 0; v < vertCount; v++) {
+        positions[v * 3] = posAttr.getX(vertStart + v)
+        positions[v * 3 + 1] = posAttr.getY(vertStart + v)
+        positions[v * 3 + 2] = posAttr.getZ(vertStart + v)
+      }
+
+      // Find triangles belonging to this shape and remap indices
+      const localIndices: number[] = []
+      for (let t = 0; t < triToShape.length; t++) {
+        if (triToShape[t] === shapeIdx) {
+          const i0 = indexAttr.getX(t * 3) - vertStart
+          const i1 = indexAttr.getX(t * 3 + 1) - vertStart
+          const i2 = indexAttr.getX(t * 3 + 2) - vertStart
+          localIndices.push(i0, i1, i2)
+        }
+      }
+
+      if (localIndices.length === 0) continue
+
+      const subGeom = new THREE.BufferGeometry()
+      subGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+      subGeom.setIndex(localIndices)
+
+      const edges = new THREE.EdgesGeometry(subGeom, 30)
+      subGeom.dispose()
+
+      const outline = new THREE.LineSegments(edges, this.OUTLINE_MATERIAL)
+      outline.renderOrder = 999
+      this.scene.add(outline)
+      this.outlineObjects.push(outline)
+    }
+  }
+
   clearHighlight(): void {
+    // Remove outline objects
+    for (const outline of this.outlineObjects) {
+      this.scene.remove(outline)
+      outline.geometry.dispose()
+    }
+    this.outlineObjects = []
+
     // Merged mesh: reset vertex colors
     if (this.highlightedVertexRanges.length > 0 && this.currentMeshes?.mergedMesh) {
       const colorAttr = this.currentMeshes.mergedMesh.geometry.getAttribute('color') as THREE.BufferAttribute
@@ -174,6 +262,8 @@ export class Viewer {
     this.camera.near = size * 0.001
     this.camera.far = size * 100
     this.camera.updateProjectionMatrix()
+    // Scale WASD speed to model size
+    this.moveSpeed = size * 0.01
   }
 
   private onClick(event: MouseEvent): void {
@@ -213,8 +303,115 @@ export class Viewer {
     this.renderer.setSize(w, h)
   }
 
+  /** Smoothly fly camera to look at a bounding box */
+  focusOnObject(object: THREE.Object3D): void {
+    const box = new THREE.Box3().setFromObject(object)
+    if (box.isEmpty()) return
+    const center = box.getCenter(new THREE.Vector3())
+    const size = box.getSize(new THREE.Vector3()).length()
+    if (size === 0 || !isFinite(size)) return
+
+    const dist = Math.max(size * 2, 1)
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize()
+
+    this.animStart.copy(this.camera.position)
+    this.animEnd.copy(center).addScaledVector(dir, dist)
+    this.animTargetStart.copy(this.controls.target)
+    this.animTargetEnd.copy(center)
+    this.animProgress = 0
+    this.animating = true
+
+    // Update near/far for new scale
+    this.camera.near = Math.max(dist * 0.001, 0.001)
+    this.camera.far = dist * 200
+    this.camera.updateProjectionMatrix()
+  }
+
+  /** Focus on a shape by its index in the shapes array */
+  focusOnShapeIndex(shapeIndex: number): void {
+    if (!this.currentMeshes) return
+
+    // Per-face mode: find the face mesh
+    const faceMesh = this.currentMeshes.faceMeshes.get(shapeIndex)
+    if (faceMesh) { this.focusOnObject(faceMesh); return }
+
+    const edgeLine = this.currentMeshes.edgeLines.get(shapeIndex)
+    if (edgeLine) { this.focusOnObject(edgeLine); return }
+
+    const vtx = this.currentMeshes.vertexPoints.get(shapeIndex)
+    if (vtx) { this.focusOnObject(vtx); return }
+
+    // Merged mode: compute bounding box from vertex range
+    if (this.currentMeshes.mergedMesh && this.currentMeshes.shapeVertexRanges) {
+      const range = this.currentMeshes.shapeVertexRanges.get(shapeIndex)
+      if (!range) return
+      const [start, count] = range
+      const posAttr = this.currentMeshes.mergedMesh.geometry.getAttribute('position') as THREE.BufferAttribute
+      const box = new THREE.Box3()
+      const v = new THREE.Vector3()
+      for (let i = 0; i < count; i++) {
+        v.fromBufferAttribute(posAttr, start + i)
+        box.expandByPoint(v)
+      }
+      if (box.isEmpty()) return
+      const center = box.getCenter(new THREE.Vector3())
+      const size = box.getSize(new THREE.Vector3()).length()
+      const dist = Math.max(size * 2, 1)
+      const dir = this.camera.position.clone().sub(this.controls.target).normalize()
+
+      this.animStart.copy(this.camera.position)
+      this.animEnd.copy(center).addScaledVector(dir, dist)
+      this.animTargetStart.copy(this.controls.target)
+      this.animTargetEnd.copy(center)
+      this.animProgress = 0
+      this.animating = true
+
+      this.camera.near = Math.max(dist * 0.001, 0.001)
+      this.camera.far = dist * 200
+      this.camera.updateProjectionMatrix()
+    }
+  }
+
+  private processKeyboard(): void {
+    if (this.keysPressed.size === 0) return
+
+    const forward = new THREE.Vector3()
+    this.camera.getWorldDirection(forward)
+    forward.y = 0
+    forward.normalize()
+    const right = new THREE.Vector3().crossVectors(forward, this.camera.up).normalize()
+
+    const delta = new THREE.Vector3()
+
+    if (this.keysPressed.has('w')) delta.add(forward)
+    if (this.keysPressed.has('s')) delta.sub(forward)
+    if (this.keysPressed.has('a')) delta.sub(right)
+    if (this.keysPressed.has('d')) delta.add(right)
+    if (this.keysPressed.has('q') || this.keysPressed.has(' ')) delta.y += 1
+    if (this.keysPressed.has('e') || this.keysPressed.has('shift')) delta.y -= 1
+
+    if (delta.lengthSq() > 0) {
+      delta.normalize().multiplyScalar(this.moveSpeed)
+      this.camera.position.add(delta)
+      this.controls.target.add(delta)
+    }
+  }
+
+  private processAnimation(): void {
+    if (!this.animating) return
+    this.animProgress = Math.min(this.animProgress + 0.04, 1)
+    const t = 1 - Math.pow(1 - this.animProgress, 3) // ease-out cubic
+
+    this.camera.position.lerpVectors(this.animStart, this.animEnd, t)
+    this.controls.target.lerpVectors(this.animTargetStart, this.animTargetEnd, t)
+
+    if (this.animProgress >= 1) this.animating = false
+  }
+
   private animate(): void {
     requestAnimationFrame(() => this.animate())
+    this.processKeyboard()
+    this.processAnimation()
     this.controls.update()
     this.renderer.render(this.scene, this.camera)
   }

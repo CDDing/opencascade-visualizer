@@ -12,11 +12,13 @@ const TYPE_ICONS: Record<string, string> = {
 }
 
 export type TreeSelectCallback = (node: TopoNode) => void
+export type TreeDblClickCallback = (node: TopoNode) => void
 
 export class TopoTree {
   private container: HTMLElement
   private selectedEl: HTMLElement | null = null
   private onSelect: TreeSelectCallback | null = null
+  private onDblClick: TreeDblClickCallback | null = null
   private nodeElements = new Map<number, HTMLElement>()
 
   constructor(container: HTMLElement) {
@@ -24,6 +26,7 @@ export class TopoTree {
   }
 
   setSelectCallback(cb: TreeSelectCallback) { this.onSelect = cb }
+  setDblClickCallback(cb: TreeDblClickCallback) { this.onDblClick = cb }
 
   render(tree: TopoNode) {
     this.container.innerHTML = ''
@@ -73,6 +76,11 @@ export class TopoTree {
       if (this.selectedEl) this.selectedEl.classList.remove('selected')
       label.classList.add('selected')
       this.selectedEl = label
+    })
+
+    label.addEventListener('dblclick', (e) => {
+      e.stopPropagation()
+      this.onDblClick?.(node)
     })
 
     wrapper.appendChild(label)

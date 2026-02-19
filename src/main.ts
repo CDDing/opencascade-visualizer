@@ -68,6 +68,11 @@ function setupInteraction() {
     viewer.highlightByShapeIndices([...faceIndices, ...edgeIndices, node.shapeIndex])
     propsPanel.show(node, currentShapes)
   })
+
+  // Tree double-click → fly camera to shape
+  topoTree.setDblClickCallback((node) => {
+    viewer.focusOnShapeIndex(node.shapeIndex)
+  })
 }
 
 function setupFileHandlers() {
