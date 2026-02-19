@@ -42,7 +42,14 @@ export function readSTEP(fileName: string, fileContent: Uint8Array): ReadResult 
       throw new Error(`STEP read failed with status: ${status.value}`)
     }
 
-    reader.TransferRoots(new oc.Handle_Message_ProgressIndicator_1())
+    // TransferRoots: try with Message_ProgressRange (v1.1.1), fallback to no-arg
+    try {
+      reader.TransferRoots(new oc.Message_ProgressRange_1())
+    } catch {
+      try { reader.TransferRoots(new oc.Handle_Message_ProgressIndicator_1()) } catch {
+        reader.TransferRoots()
+      }
+    }
     const shape = registry.track(reader.OneShape())
 
     if (shape.IsNull()) {
@@ -73,15 +80,21 @@ export function readBREP(fileName: string, fileContent: Uint8Array): ReadResult 
   const builder = new oc.BRep_Builder()
 
   try {
-    const success = oc.BRepTools.Read_2(
-      shape,
-      vfsPath,
-      builder,
-      new oc.Handle_Message_ProgressIndicator_1(),
-    )
+    let success: boolean
+    try {
+      success = oc.BRepTools.Read_2(shape, vfsPath, builder, new oc.Message_ProgressRange_1())
+    } catch {
+      try {
+        success = oc.BRepTools.Read_2(shape, vfsPath, builder, new oc.Handle_Message_ProgressIndicator_1())
+      } catch {
+        success = oc.BRepTools.Read_1(shape, vfsPath, builder)
+      }
+    }
 
-    if (!success) {
-      throw new Error('BREP read failed')
+    if (!success || shape.IsNull()) {
+      shape.delete()
+      registry.untrack(shape)
+      throw new Error('BREP read failed or produced null shape')
     }
 
     return { shape, fileName }

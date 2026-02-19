@@ -56,7 +56,7 @@ function setupInteraction() {
     }
     viewer.highlightByShapeIndices([shapeIndex])
     topoTree.selectByShapeIndex(shapeIndex)
-    const node = findNodeByShapeIndex(currentTree!, shapeIndex)
+    const node = currentTree ? findNodeByShapeIndex(currentTree, shapeIndex) : null
     if (node) propsPanel.show(node, currentShapes)
   })
 

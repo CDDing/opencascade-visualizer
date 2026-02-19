@@ -65,6 +65,7 @@ export class PropertiesPanel {
     props.push(['X', pnt.X().toFixed(4)])
     props.push(['Y', pnt.Y().toFixed(4)])
     props.push(['Z', pnt.Z().toFixed(4)])
+    pnt.delete?.()
   }
 
   private addSolidProps(oc: any, solid: any, props: [string, string][]) {
