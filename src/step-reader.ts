@@ -25,24 +25,56 @@ export interface ReadResult {
  * @param fileContent  Raw file bytes.
  * @throws If the STEP reader cannot parse the file or the result is null.
  */
+let stepControllerInitialized = false
+
 export function readSTEP(fileName: string, fileContent: Uint8Array): ReadResult {
   const oc = getOC()
 
-  // Write file into the Emscripten virtual filesystem
-  const vfsPath = `/${fileName}`
+  // Initialize STEP/IGES controllers (required before first use)
+  if (!stepControllerInitialized) {
+    // Static method — try multiple binding patterns
+    try { oc.STEPControl_Controller.Init() } catch (e1) {
+      console.log('[STEP] Static Init failed, trying instance:', e1)
+      try {
+        const ctrl = new oc.STEPControl_Controller()
+        ctrl.Init_1 ? ctrl.Init_1() : ctrl.Init()
+        ctrl.delete?.()
+      } catch (e2) {
+        console.log('[STEP] Instance Init failed, trying XSAlgo:', e2)
+        try { oc.XSAlgo.Init() } catch (e3) {
+          console.warn('[STEP] All init attempts failed:', e3)
+        }
+      }
+    }
+    stepControllerInitialized = true
+    console.log('[STEP] Controller init attempted')
+  }
+
+  // Write to Emscripten VFS — use absolute path for FS.writeFile,
+  // but bare filename for ReadFile (confirmed pattern from CascadeStudio/Replicad)
+  const safeName = 'input.step'
+  const vfsPath = `/${safeName}`
+
+  try { oc.FS.unlink(vfsPath) } catch { /* ok if not exists */ }
   oc.FS.writeFile(vfsPath, fileContent)
+  console.log(`[STEP] Wrote ${fileContent.length} bytes to VFS`)
 
   const reader = new oc.STEPControl_Reader_1()
 
   try {
-    const status = reader.ReadFile(vfsPath)
+    // Key: pass bare filename (no leading slash) to ReadFile
+    const status = reader.ReadFile(safeName)
 
-    // IFSelect_RetDone is typically value 1 in opencascade.js v1.x
-    if (status.value !== 1) {
-      throw new Error(`STEP read failed with status: ${status.value}`)
+    // Debug: log actual status
+    const statusVal = typeof status === 'object' ? status.value : status
+    console.log(`[STEP] ReadFile status:`, status, `value:`, statusVal)
+
+    // IFSelect_RetDone = 1
+    if (statusVal !== 1) {
+      throw new Error(`STEP read failed with status: ${statusVal}`)
     }
 
-    // TransferRoots: try with Message_ProgressRange (v1.1.1), fallback to no-arg
+    // TransferRoots: try multiple overloads for v1.1.1 compat
     try {
       reader.TransferRoots(new oc.Message_ProgressRange_1())
     } catch {
@@ -50,6 +82,8 @@ export function readSTEP(fileName: string, fileContent: Uint8Array): ReadResult 
         reader.TransferRoots()
       }
     }
+    const nShapes = reader.NbShapes()
+    console.log(`[STEP] TransferRoots done, NbShapes: ${nShapes}`)
     const shape = registry.track(reader.OneShape())
 
     if (shape.IsNull()) {
@@ -73,7 +107,8 @@ export function readSTEP(fileName: string, fileContent: Uint8Array): ReadResult 
 export function readBREP(fileName: string, fileContent: Uint8Array): ReadResult {
   const oc = getOC()
 
-  const vfsPath = `/${fileName}`
+  const safeName = 'input.brep'
+  const vfsPath = `/${safeName}`
   oc.FS.writeFile(vfsPath, fileContent)
 
   const shape = registry.track(new oc.TopoDS_Shape())
@@ -82,12 +117,12 @@ export function readBREP(fileName: string, fileContent: Uint8Array): ReadResult 
   try {
     let success: boolean
     try {
-      success = oc.BRepTools.Read_2(shape, vfsPath, builder, new oc.Message_ProgressRange_1())
+      success = oc.BRepTools.Read_2(shape, safeName, builder, new oc.Message_ProgressRange_1())
     } catch {
       try {
-        success = oc.BRepTools.Read_2(shape, vfsPath, builder, new oc.Handle_Message_ProgressIndicator_1())
+        success = oc.BRepTools.Read_2(shape, safeName, builder, new oc.Handle_Message_ProgressIndicator_1())
       } catch {
-        success = oc.BRepTools.Read_1(shape, vfsPath, builder)
+        success = oc.BRepTools.Read_1(shape, safeName, builder)
       }
     }
 

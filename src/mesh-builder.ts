@@ -2,11 +2,10 @@
  * Mesh Builder
  *
  * Converts OCCT TopoDS_Shapes into Three.js geometry objects.
- * Generates per-Face meshes, per-Edge line segments, and per-Vertex points
- * from the BRep tessellation produced by BRepMesh_IncrementalMesh.
- *
- * The deflection parameter is computed adaptively from the shape bounding box
- * diagonal, ensuring reasonable tessellation quality across different scales.
+ * For small models: per-Face meshes (clickable), per-Edge lines, per-Vertex points.
+ * For large models (>MERGE_THRESHOLD faces): merges all faces into a single
+ * mesh with a shapeIndex attribute for raycasting-based selection. Edges and
+ * vertices are skipped for performance.
  */
 
 import * as THREE from 'three'
@@ -17,15 +16,24 @@ import { getOC } from './occ-loader'
 // ---------------------------------------------------------------------------
 
 export interface ShapeMeshes {
-  /** shapeIndex -> THREE.Mesh for each Face in the shape tree */
+  /** shapeIndex -> THREE.Mesh for each Face (small models only) */
   faceMeshes: Map<number, THREE.Mesh>
-  /** shapeIndex -> THREE.LineSegments for each Edge */
+  /** shapeIndex -> THREE.LineSegments for each Edge (small models only) */
   edgeLines: Map<number, THREE.LineSegments>
-  /** shapeIndex -> THREE.Points for each Vertex */
+  /** shapeIndex -> THREE.Points for each Vertex (small models only) */
   vertexPoints: Map<number, THREE.Points>
-  /** A Group that owns every generated object (faces + edges + vertices) */
+  /** A Group that owns every generated object */
   group: THREE.Group
+  /** Merged mesh (large models) — null for small models */
+  mergedMesh: THREE.Mesh | null
+  /** Triangle index → shapeIndex lookup (large models) */
+  triToShape: Uint32Array | null
+  /** shapeIndex → [startVertexIndex, count] for vertex color highlighting */
+  shapeVertexRanges: Map<number, [number, number]> | null
 }
+
+/** Face count above which we switch to merged rendering */
+const MERGE_THRESHOLD = 200
 
 // ---------------------------------------------------------------------------
 // Shared materials
@@ -50,14 +58,6 @@ const VERTEX_MATERIAL = new THREE.PointsMaterial({
 // Bounding-box helper
 // ---------------------------------------------------------------------------
 
-/**
- * Compute the diagonal length of the bounding box around `shape`.
- *
- * opencascade.js v1.1.1 (Emscripten) exposes `Bnd_Box.Get` with six
- * reference-like parameters. In the JS binding these are plain objects
- * `{ current: <number> }` whose `.current` property is written to by
- * the C++ side.
- */
 function computeDiagonal(oc: any, shape: any): number {
   const box = new oc.Bnd_Box_1()
   oc.BRepBndLib.Add(shape, box, false)
@@ -66,7 +66,6 @@ function computeDiagonal(oc: any, shape: any): number {
   let xMax = 100, yMax = 100, zMax = 100
 
   try {
-    // Emscripten out-parameter pattern: pass objects with `current` property
     const oXMin = { current: 0 }
     const oYMin = { current: 0 }
     const oZMin = { current: 0 }
@@ -77,7 +76,6 @@ function computeDiagonal(oc: any, shape: any): number {
     xMin = oXMin.current; yMin = oYMin.current; zMin = oZMin.current
     xMax = oXMax.current; yMax = oYMax.current; zMax = oZMax.current
   } catch {
-    // Fallback: try CornerMin / CornerMax if Get() is unavailable
     try {
       const pMin = box.CornerMin()
       const pMax = box.CornerMax()
@@ -90,28 +88,32 @@ function computeDiagonal(oc: any, shape: any): number {
   }
 
   box.delete()
-
   return Math.sqrt(
     (xMax - xMin) ** 2 + (yMax - yMin) ** 2 + (zMax - zMin) ** 2,
   )
 }
 
 // ---------------------------------------------------------------------------
-// Face -> Mesh
+// Face triangulation extraction (shared by both paths)
 // ---------------------------------------------------------------------------
 
-function buildFaceMesh(
+interface FaceGeomData {
+  positions: Float32Array
+  indices: Uint32Array
+  shapeIndex: number
+}
+
+function extractFaceGeometry(
   oc: any,
   face: any,
   shapeIndex: number,
-): THREE.Mesh | null {
+): FaceGeomData | null {
   const location = new oc.TopLoc_Location_1()
 
   let tri: any
   try {
     tri = oc.BRep_Tool.Triangulation(face, location, 0)
   } catch {
-    // Some overloads accept only 2 args (face, location)
     try {
       tri = oc.BRep_Tool.Triangulation(face, location)
     } catch {
@@ -134,20 +136,16 @@ function buildFaceMesh(
     return null
   }
 
-  // --- Collect transformation from location ---
   const trsf = location.Transformation()
   const hasTransform = !location.IsIdentity()
 
-  // --- Positions ---
+  // Positions
   const positions = new Float32Array(nbNodes * 3)
   for (let i = 1; i <= nbNodes; i++) {
     const node = triangulation.Node(i)
-    let x = node.X()
-    let y = node.Y()
-    let z = node.Z()
+    let x = node.X(), y = node.Y(), z = node.Z()
 
     if (hasTransform) {
-      // Apply the location transform via gp_Pnt.Transform
       const pnt = new oc.gp_Pnt_3(x, y, z)
       pnt.Transform(trsf)
       x = pnt.X(); y = pnt.Y(); z = pnt.Z()
@@ -158,13 +156,10 @@ function buildFaceMesh(
     positions[idx] = x
     positions[idx + 1] = y
     positions[idx + 2] = z
-
-    // If Node returns a handle that needs cleanup
     node.delete?.()
   }
 
-  // --- Indices ---
-  // Determine face orientation; if REVERSED (value 1) we flip winding
+  // Indices (flip winding if face is REVERSED)
   const orientVal = face.Orientation_1()
   const orientNum = typeof orientVal === 'object' ? orientVal.value : orientVal
   const reversed = orientNum === 1
@@ -172,59 +167,108 @@ function buildFaceMesh(
   const indices = new Uint32Array(nbTriangles * 3)
   for (let i = 1; i <= nbTriangles; i++) {
     const triangle = triangulation.Triangle(i)
-    // Value() is 1-indexed; subtract 1 for zero-based buffer indices
     const v1 = triangle.Value(1) - 1
     const v2 = triangle.Value(2) - 1
     const v3 = triangle.Value(3) - 1
 
     const base = (i - 1) * 3
     if (reversed) {
-      indices[base] = v1
-      indices[base + 1] = v3
-      indices[base + 2] = v2
+      indices[base] = v1; indices[base + 1] = v3; indices[base + 2] = v2
     } else {
-      indices[base] = v1
-      indices[base + 1] = v2
-      indices[base + 2] = v3
+      indices[base] = v1; indices[base + 1] = v2; indices[base + 2] = v3
     }
-
     triangle.delete?.()
   }
 
-  // --- Build Three.js geometry ---
-  const geometry = new THREE.BufferGeometry()
-  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
-  geometry.computeVertexNormals()
-
-  const mesh = new THREE.Mesh(geometry, DEFAULT_MATERIAL.clone())
-  mesh.userData.shapeIndex = shapeIndex
-
   location.delete()
-  return mesh
+  return { positions, indices, shapeIndex }
 }
 
 // ---------------------------------------------------------------------------
-// Edge -> LineSegments
+// Merged mesh builder (large models)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_COLOR = new THREE.Color(0x8899aa)
+
+function buildMergedFaceMesh(faceData: FaceGeomData[]): {
+  mesh: THREE.Mesh
+  triToShape: Uint32Array
+  shapeVertexRanges: Map<number, [number, number]>
+} {
+  let totalVerts = 0, totalTris = 0
+  for (const fd of faceData) {
+    totalVerts += fd.positions.length / 3
+    totalTris += fd.indices.length / 3
+  }
+
+  const positions = new Float32Array(totalVerts * 3)
+  const colors = new Float32Array(totalVerts * 3)
+  const indices = new Uint32Array(totalTris * 3)
+  const triToShape = new Uint32Array(totalTris)
+  const shapeVertexRanges = new Map<number, [number, number]>()
+
+  let vertOffset = 0, triOffset = 0
+  for (const fd of faceData) {
+    const nVerts = fd.positions.length / 3
+    const nTris = fd.indices.length / 3
+
+    positions.set(fd.positions, vertOffset * 3)
+
+    // Default vertex colors
+    for (let v = 0; v < nVerts; v++) {
+      const ci = (vertOffset + v) * 3
+      colors[ci] = DEFAULT_COLOR.r
+      colors[ci + 1] = DEFAULT_COLOR.g
+      colors[ci + 2] = DEFAULT_COLOR.b
+    }
+
+    // Track vertex range per shapeIndex
+    shapeVertexRanges.set(fd.shapeIndex, [vertOffset, nVerts])
+
+    for (let i = 0; i < fd.indices.length; i++) {
+      indices[triOffset * 3 + i] = fd.indices[i] + vertOffset
+    }
+    for (let i = 0; i < nTris; i++) {
+      triToShape[triOffset + i] = fd.shapeIndex
+    }
+
+    vertOffset += nVerts
+    triOffset += nTris
+  }
+
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+  geometry.computeVertexNormals()
+
+  const material = new THREE.MeshPhongMaterial({
+    vertexColors: true,
+    specular: 0x222222,
+    shininess: 40,
+    side: THREE.DoubleSide,
+  })
+
+  const mesh = new THREE.Mesh(geometry, material)
+  return { mesh, triToShape, shapeVertexRanges }
+}
+
+// ---------------------------------------------------------------------------
+// Edge / Vertex builders (small models only)
 // ---------------------------------------------------------------------------
 
 function buildEdgeLine(
-  oc: any,
-  edge: any,
-  shapeIndex: number,
+  oc: any, edge: any, shapeIndex: number,
 ): THREE.LineSegments | null {
   const location = new oc.TopLoc_Location_1()
 
   let polygon: any = null
-  try {
-    polygon = oc.BRep_Tool.Polygon3D(edge, location)
-  } catch {
+  try { polygon = oc.BRep_Tool.Polygon3D(edge, location) } catch {
     location.delete()
     return null
   }
 
   if (!polygon || polygon.IsNull()) {
-    // Fallback: try to extract a polyline from an adjacent face triangulation
     const line = buildEdgeFromCurve(oc, edge, shapeIndex)
     location.delete()
     return line
@@ -232,83 +276,52 @@ function buildEdgeLine(
 
   const poly = polygon.get()
   const nbNodes = poly.NbNodes()
-
-  if (nbNodes < 2) {
-    location.delete()
-    return null
-  }
+  if (nbNodes < 2) { location.delete(); return null }
 
   const trsf = location.Transformation()
   const hasTransform = !location.IsIdentity()
 
-  // LineSegments expects pairs of points: [p0,p1, p1,p2, p2,p3, ...]
   const positions = new Float32Array((nbNodes - 1) * 6)
   let prev = getPolygonNode(oc, poly, 1, trsf, hasTransform)
 
   for (let i = 2; i <= nbNodes; i++) {
     const cur = getPolygonNode(oc, poly, i, trsf, hasTransform)
     const base = (i - 2) * 6
-    positions[base] = prev[0]
-    positions[base + 1] = prev[1]
-    positions[base + 2] = prev[2]
-    positions[base + 3] = cur[0]
-    positions[base + 4] = cur[1]
-    positions[base + 5] = cur[2]
+    positions[base] = prev[0]; positions[base + 1] = prev[1]; positions[base + 2] = prev[2]
+    positions[base + 3] = cur[0]; positions[base + 4] = cur[1]; positions[base + 5] = cur[2]
     prev = cur
   }
 
   const geometry = new THREE.BufferGeometry()
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-
   const line = new THREE.LineSegments(geometry, EDGE_MATERIAL)
   line.userData.shapeIndex = shapeIndex
-
   location.delete()
   return line
 }
 
-/**
- * Extract a single node (1-indexed) from a Poly_Polygon3D and optionally
- * apply the location transformation. Returns [x, y, z].
- */
 function getPolygonNode(
-  oc: any,
-  poly: any,
-  index: number,
-  trsf: any,
-  hasTransform: boolean,
+  oc: any, poly: any, index: number, trsf: any, hasTransform: boolean,
 ): [number, number, number] {
   const node = poly.Node(index)
-  let x = node.X()
-  let y = node.Y()
-  let z = node.Z()
+  let x = node.X(), y = node.Y(), z = node.Z()
   node.delete?.()
-
   if (hasTransform) {
     const pnt = new oc.gp_Pnt_3(x, y, z)
     pnt.Transform(trsf)
     x = pnt.X(); y = pnt.Y(); z = pnt.Z()
     pnt.delete()
   }
-
   return [x, y, z]
 }
 
-/**
- * Fallback edge tessellation using BRepAdaptor_Curve and GCPnts_TangentialDeflection.
- * Used when Polygon3D is not available (edge not attached to a meshed face).
- */
 function buildEdgeFromCurve(
-  oc: any,
-  edge: any,
-  shapeIndex: number,
+  oc: any, edge: any, shapeIndex: number,
 ): THREE.LineSegments | null {
   try {
     const adaptor = new oc.BRepAdaptor_Curve_2(edge)
     const first = adaptor.FirstParameter()
     const last = adaptor.LastParameter()
-
-    // Sample the curve at evenly spaced parameters
     const nbSamples = 32
     const step = (last - first) / nbSamples
     const points: number[] = []
@@ -319,28 +332,20 @@ function buildEdgeFromCurve(
       points.push(pnt.X(), pnt.Y(), pnt.Z())
       pnt.delete?.()
     }
-
     adaptor.delete()
 
     if (points.length < 6) return null
 
-    // Build line-segment pairs
     const nPts = points.length / 3
     const positions = new Float32Array((nPts - 1) * 6)
     for (let i = 0; i < nPts - 1; i++) {
-      const base = i * 6
-      const s = i * 3
-      positions[base] = points[s]
-      positions[base + 1] = points[s + 1]
-      positions[base + 2] = points[s + 2]
-      positions[base + 3] = points[s + 3]
-      positions[base + 4] = points[s + 4]
-      positions[base + 5] = points[s + 5]
+      const base = i * 6, s = i * 3
+      positions[base] = points[s]; positions[base + 1] = points[s + 1]; positions[base + 2] = points[s + 2]
+      positions[base + 3] = points[s + 3]; positions[base + 4] = points[s + 4]; positions[base + 5] = points[s + 5]
     }
 
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-
     const line = new THREE.LineSegments(geometry, EDGE_MATERIAL)
     line.userData.shapeIndex = shapeIndex
     return line
@@ -349,26 +354,16 @@ function buildEdgeFromCurve(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Vertex -> Points
-// ---------------------------------------------------------------------------
-
 function buildVertexPoint(
-  oc: any,
-  vertex: any,
-  shapeIndex: number,
+  oc: any, vertex: any, shapeIndex: number,
 ): THREE.Points | null {
   try {
     const pnt = oc.BRep_Tool.Pnt(vertex)
-    const x = pnt.X()
-    const y = pnt.Y()
-    const z = pnt.Z()
+    const x = pnt.X(), y = pnt.Y(), z = pnt.Z()
     pnt.delete?.()
-
     const positions = new Float32Array([x, y, z])
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-
     const points = new THREE.Points(geometry, VERTEX_MATERIAL)
     points.userData.shapeIndex = shapeIndex
     return points
@@ -381,15 +376,6 @@ function buildVertexPoint(
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/**
- * Build Three.js meshes, lines, and points from an OCCT shape tree.
- *
- * @param rootShape  The top-level TopoDS_Shape.
- * @param shapes     Flat array of sub-shapes as returned by
- *                   `TopoExplorer.buildTree().shapes` (indexed by shapeIndex).
- * @returns          A {@link ShapeMeshes} object containing Maps keyed by
- *                   shapeIndex and a parent THREE.Group.
- */
 export function buildMeshes(rootShape: any, shapes: any[]): ShapeMeshes {
   const oc = getOC()
   const group = new THREE.Group()
@@ -397,56 +383,96 @@ export function buildMeshes(rootShape: any, shapes: any[]): ShapeMeshes {
   const edgeLines = new Map<number, THREE.LineSegments>()
   const vertexPoints = new Map<number, THREE.Points>()
 
-  // --- Adaptive deflection from bounding-box diagonal ---
+  // --- Adaptive deflection ---
   const diagonal = computeDiagonal(oc, rootShape)
   const deflection = Math.max(diagonal * 0.001, 0.01)
+  console.log(`[MESH] Bounding diagonal: ${diagonal}, deflection: ${deflection}`)
 
-  // --- Tessellate the entire shape at once ---
-  const mesher = new oc.BRepMesh_IncrementalMesh_2(
-    rootShape,
-    deflection,
-    false,
-    deflection * 5,
-    true,
-  )
-  mesher.delete()
+  // --- Tessellate ---
+  try {
+    const mesher = new oc.BRepMesh_IncrementalMesh_2(
+      rootShape, deflection, false, deflection * 5, true,
+    )
+    mesher.delete()
+    console.log('[MESH] Tessellation complete')
+  } catch (e) {
+    console.error('[MESH] Tessellation FAILED:', e)
+  }
 
-  // --- Convert each sub-shape to Three.js objects ---
+  // --- Count faces to decide strategy ---
+  let faceCount = 0
+  for (let i = 0; i < shapes.length; i++) {
+    const tv = shapes[i].ShapeType()
+    const tn = typeof tv === 'object' ? tv.value : tv
+    if (tn === 4) faceCount++
+  }
+
+  const useMerged = faceCount > MERGE_THRESHOLD
+  console.log(`[MESH] ${faceCount} faces, strategy: ${useMerged ? 'MERGED' : 'per-face'} (threshold: ${MERGE_THRESHOLD})`)
+
+  // --- Extract face geometry data ---
+  const faceDataList: FaceGeomData[] = []
+
   for (let i = 0; i < shapes.length; i++) {
     const shape = shapes[i]
-    const typeVal = shape.ShapeType()
-    const typeNum = typeof typeVal === 'object' ? typeVal.value : typeVal
+    const tv = shape.ShapeType()
+    const tn = typeof tv === 'object' ? tv.value : tv
 
-    if (typeNum === 4) {
-      // Face
-      const mesh = buildFaceMesh(oc, shape, i)
-      if (mesh) {
-        faceMeshes.set(i, mesh)
-        group.add(mesh)
-      }
-    } else if (typeNum === 6) {
-      // Edge
-      const line = buildEdgeLine(oc, shape, i)
-      if (line) {
-        edgeLines.set(i, line)
-        group.add(line)
-      }
-    } else if (typeNum === 7) {
-      // Vertex
-      const pt = buildVertexPoint(oc, shape, i)
-      if (pt) {
-        vertexPoints.set(i, pt)
-        group.add(pt)
-      }
+    if (tn === 4) {
+      try {
+        const face = oc.TopoDS.Face_1 ? oc.TopoDS.Face_1(shape) : oc.TopoDS.Face(shape)
+        const data = extractFaceGeometry(oc, face, i)
+        if (data) {
+          if (useMerged) {
+            faceDataList.push(data)
+          } else {
+            // Build individual mesh
+            const geometry = new THREE.BufferGeometry()
+            geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3))
+            geometry.setIndex(new THREE.BufferAttribute(data.indices, 1))
+            geometry.computeVertexNormals()
+            const mesh = new THREE.Mesh(geometry, DEFAULT_MATERIAL.clone())
+            mesh.userData.shapeIndex = i
+            faceMeshes.set(i, mesh)
+            group.add(mesh)
+          }
+        }
+      } catch { /* skip */ }
+    } else if (!useMerged && tn === 6) {
+      try {
+        const edge = oc.TopoDS.Edge_1 ? oc.TopoDS.Edge_1(shape) : oc.TopoDS.Edge(shape)
+        const line = buildEdgeLine(oc, edge, i)
+        if (line) { edgeLines.set(i, line); group.add(line) }
+      } catch { /* skip */ }
+    } else if (!useMerged && tn === 7) {
+      try {
+        const vertex = oc.TopoDS.Vertex_1 ? oc.TopoDS.Vertex_1(shape) : oc.TopoDS.Vertex(shape)
+        const pt = buildVertexPoint(oc, vertex, i)
+        if (pt) { vertexPoints.set(i, pt); group.add(pt) }
+      } catch { /* skip */ }
     }
   }
 
-  return { faceMeshes, edgeLines, vertexPoints, group }
+  // --- Build merged mesh if needed ---
+  let mergedMesh: THREE.Mesh | null = null
+  let triToShape: Uint32Array | null = null
+  let shapeVertexRanges: Map<number, [number, number]> | null = null
+
+  if (useMerged && faceDataList.length > 0) {
+    const result = buildMergedFaceMesh(faceDataList)
+    mergedMesh = result.mesh
+    triToShape = result.triToShape
+    shapeVertexRanges = result.shapeVertexRanges
+    group.add(mergedMesh)
+    console.log(`[MESH] Merged: ${faceDataList.length} faces → 1 draw call, ${triToShape.length} triangles`)
+  }
+
+  console.log(`[MESH] Built: ${faceMeshes.size} individual faces, ${edgeLines.size} edges, ${vertexPoints.size} vertices`)
+  return { faceMeshes, edgeLines, vertexPoints, group, mergedMesh, triToShape, shapeVertexRanges }
 }
 
 /**
- * Dispose all Three.js geometries and materials owned by a {@link ShapeMeshes}
- * instance.  Call this before discarding a ShapeMeshes to avoid GPU leaks.
+ * Dispose all Three.js geometries and materials.
  */
 export function disposeMeshes(sm: ShapeMeshes): void {
   sm.group.traverse((obj) => {

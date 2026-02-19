@@ -18,6 +18,8 @@ export class Viewer {
 
   private readonly HIGHLIGHT_COLOR = new THREE.Color(0x44aaff)
   private readonly HIGHLIGHT_EMISSIVE = new THREE.Color(0x112244)
+  private readonly DEFAULT_VERTEX_COLOR = new THREE.Color(0x8899aa)
+  private highlightedVertexRanges: [number, number][] = []
 
   constructor(container: HTMLElement) {
     this.container = container
@@ -78,6 +80,24 @@ export class Viewer {
     if (!this.currentMeshes) return
     const indexSet = new Set(indices)
 
+    // Merged mesh: use vertex colors
+    if (this.currentMeshes.mergedMesh && this.currentMeshes.shapeVertexRanges) {
+      const colorAttr = this.currentMeshes.mergedMesh.geometry.getAttribute('color') as THREE.BufferAttribute
+      const ranges = this.currentMeshes.shapeVertexRanges
+      for (const shapeIdx of indexSet) {
+        const range = ranges.get(shapeIdx)
+        if (!range) continue
+        const [start, count] = range
+        for (let v = 0; v < count; v++) {
+          colorAttr.setXYZ(start + v, this.HIGHLIGHT_COLOR.r, this.HIGHLIGHT_COLOR.g, this.HIGHLIGHT_COLOR.b)
+        }
+        this.highlightedVertexRanges.push(range)
+      }
+      colorAttr.needsUpdate = true
+      return
+    }
+
+    // Per-face mode
     for (const [idx, mesh] of this.currentMeshes.faceMeshes) {
       if (indexSet.has(idx)) {
         const mat = mesh.material as THREE.MeshPhongMaterial
@@ -105,6 +125,20 @@ export class Viewer {
   }
 
   clearHighlight(): void {
+    // Merged mesh: reset vertex colors
+    if (this.highlightedVertexRanges.length > 0 && this.currentMeshes?.mergedMesh) {
+      const colorAttr = this.currentMeshes.mergedMesh.geometry.getAttribute('color') as THREE.BufferAttribute
+      for (const [start, count] of this.highlightedVertexRanges) {
+        for (let v = 0; v < count; v++) {
+          colorAttr.setXYZ(start + v, this.DEFAULT_VERTEX_COLOR.r, this.DEFAULT_VERTEX_COLOR.g, this.DEFAULT_VERTEX_COLOR.b)
+        }
+      }
+      colorAttr.needsUpdate = true
+      this.highlightedVertexRanges = []
+      return
+    }
+
+    // Per-face mode
     for (const obj of this.highlightedObjects) {
       if (obj instanceof THREE.Mesh) {
         const m = obj.material as THREE.MeshPhongMaterial
@@ -123,8 +157,16 @@ export class Viewer {
 
   private fitToView(object: THREE.Object3D): void {
     const box = new THREE.Box3().setFromObject(object)
+    if (box.isEmpty()) {
+      console.warn('[Viewer] fitToView: empty bounding box, skipping')
+      return
+    }
     const center = box.getCenter(new THREE.Vector3())
     const size = box.getSize(new THREE.Vector3()).length()
+    if (size === 0 || !isFinite(size)) {
+      console.warn('[Viewer] fitToView: invalid size', size)
+      return
+    }
     this.controls.target.copy(center)
     this.camera.position.copy(center).add(
       new THREE.Vector3(size * 0.8, size * 0.6, size * 0.8)
@@ -140,6 +182,20 @@ export class Viewer {
     this.mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
     this.mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
     this.raycaster.setFromCamera(this.mouse, this.camera)
+
+    // Merged mesh: use triangle index → shapeIndex lookup
+    if (this.currentMeshes.mergedMesh && this.currentMeshes.triToShape) {
+      const intersects = this.raycaster.intersectObject(this.currentMeshes.mergedMesh)
+      if (intersects.length > 0 && intersects[0].faceIndex != null) {
+        const shapeIndex = this.currentMeshes.triToShape[intersects[0].faceIndex]
+        this.onSelect?.(shapeIndex)
+      } else {
+        this.onSelect?.(null)
+      }
+      return
+    }
+
+    // Per-face meshes: original approach
     const meshArray = Array.from(this.currentMeshes.faceMeshes.values())
     const intersects = this.raycaster.intersectObjects(meshArray)
     if (intersects.length > 0) {
