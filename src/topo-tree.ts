@@ -16,22 +16,41 @@ export type TreeDblClickCallback = (node: TopoNode) => void
 
 export class TopoTree {
   private container: HTMLElement
+  private breadcrumbEl: HTMLElement
+  private treeEl: HTMLElement
   private selectedEl: HTMLElement | null = null
   private onSelect: TreeSelectCallback | null = null
   private onDblClick: TreeDblClickCallback | null = null
   private nodeElements = new Map<number, HTMLElement>()
+  private parentMap = new Map<number, TopoNode | null>()
+  private nodeMap = new Map<number, TopoNode>()
 
   constructor(container: HTMLElement) {
     this.container = container
+
+    // Create breadcrumb bar
+    this.breadcrumbEl = document.createElement('div')
+    this.breadcrumbEl.className = 'tree-breadcrumb'
+    this.container.appendChild(this.breadcrumbEl)
+
+    // Create tree container
+    this.treeEl = document.createElement('div')
+    this.treeEl.className = 'tree-body'
+    this.container.appendChild(this.treeEl)
   }
 
   setSelectCallback(cb: TreeSelectCallback) { this.onSelect = cb }
   setDblClickCallback(cb: TreeDblClickCallback) { this.onDblClick = cb }
 
   render(tree: TopoNode) {
-    this.container.innerHTML = ''
+    this.treeEl.innerHTML = ''
     this.nodeElements.clear()
-    this.container.appendChild(this.createNodeEl(tree))
+    this.parentMap.clear()
+    this.nodeMap.clear()
+    this.breadcrumbEl.innerHTML = ''
+
+    this.buildMaps(tree, null)
+    this.treeEl.appendChild(this.createNodeEl(tree))
   }
 
   selectByShapeIndex(shapeIndex: number) {
@@ -42,10 +61,70 @@ export class TopoTree {
       el.scrollIntoView({ block: 'nearest' })
       this.selectedEl = el
     }
+    const node = this.nodeMap.get(shapeIndex)
+    if (node) this.updateBreadcrumb(node)
   }
 
   clearSelection() {
     if (this.selectedEl) { this.selectedEl.classList.remove('selected'); this.selectedEl = null }
+    this.breadcrumbEl.innerHTML = ''
+  }
+
+  private buildMaps(node: TopoNode, parent: TopoNode | null) {
+    this.parentMap.set(node.shapeIndex, parent)
+    this.nodeMap.set(node.shapeIndex, node)
+    for (const child of node.children) {
+      this.buildMaps(child, node)
+    }
+  }
+
+  private getAncestors(node: TopoNode): TopoNode[] {
+    const path: TopoNode[] = []
+    let current: TopoNode | null | undefined = node
+    while (current) {
+      path.unshift(current)
+      current = this.parentMap.get(current.shapeIndex) ?? null
+    }
+    return path
+  }
+
+  private updateBreadcrumb(node: TopoNode) {
+    this.breadcrumbEl.innerHTML = ''
+    const path = this.getAncestors(node)
+
+    for (let i = 0; i < path.length; i++) {
+      const ancestor = path[i]
+
+      if (i > 0) {
+        const sep = document.createElement('span')
+        sep.className = 'breadcrumb-sep'
+        sep.textContent = '\u203A' // ›
+        this.breadcrumbEl.appendChild(sep)
+      }
+
+      const crumb = document.createElement('span')
+      crumb.className = 'breadcrumb-item'
+      if (i === path.length - 1) crumb.classList.add('active')
+
+      const icon = TYPE_ICONS[ancestor.type] || '?'
+      crumb.textContent = `${icon} ${ancestor.type}_${ancestor.id}`
+
+      crumb.addEventListener('click', (e) => {
+        e.stopPropagation()
+        // Select this ancestor — triggers highlight + outline
+        this.onSelect?.(ancestor)
+        if (this.selectedEl) this.selectedEl.classList.remove('selected')
+        const el = this.nodeElements.get(ancestor.shapeIndex)
+        if (el) {
+          el.classList.add('selected')
+          el.scrollIntoView({ block: 'nearest' })
+          this.selectedEl = el
+        }
+        this.updateBreadcrumb(ancestor)
+      })
+
+      this.breadcrumbEl.appendChild(crumb)
+    }
   }
 
   private createNodeEl(node: TopoNode): HTMLElement {
@@ -76,6 +155,7 @@ export class TopoTree {
       if (this.selectedEl) this.selectedEl.classList.remove('selected')
       label.classList.add('selected')
       this.selectedEl = label
+      this.updateBreadcrumb(node)
     })
 
     label.addEventListener('dblclick', (e) => {

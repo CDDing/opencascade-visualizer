@@ -12,7 +12,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; b
 
 #main { display: flex; flex: 1; overflow: hidden; }
 
-#topo-tree, #properties { width: 250px; min-width: 200px; background: #252526; border-right: 1px solid #404040; overflow-y: auto; font-size: 12px; }
+#topo-tree, #properties { width: 250px; min-width: 200px; background: #252526; border-right: 1px solid #404040; font-size: 12px; display: flex; flex-direction: column; }
+#properties { overflow-y: auto; }
+#tree-content { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
 #properties { border-right: none; border-left: 1px solid #404040; }
 .panel-title { padding: 8px 12px; font-weight: 600; font-size: 11px; text-transform: uppercase; color: #888; border-bottom: 1px solid #333; }
 
@@ -24,6 +26,15 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; b
 #loading-overlay.hidden { display: none; }
 .loader { text-align: center; color: #fff; }
 .loader progress { width: 300px; margin-top: 12px; }
+
+.tree-breadcrumb { display: flex; align-items: center; gap: 2px; padding: 4px 8px; background: #1e1e1e; border-bottom: 1px solid #333; min-height: 24px; overflow-x: auto; white-space: nowrap; font-size: 11px; }
+.tree-breadcrumb:empty { display: none; }
+.breadcrumb-item { padding: 1px 4px; border-radius: 3px; cursor: pointer; color: #888; }
+.breadcrumb-item:hover { background: #2a2d2e; color: #ccc; }
+.breadcrumb-item.active { color: #e0e0e0; }
+.breadcrumb-sep { color: #555; font-size: 10px; }
+
+.tree-body { overflow-y: auto; flex: 1; }
 
 .tree-node { padding: 2px 0 2px 12px; cursor: pointer; user-select: none; white-space: nowrap; }
 .tree-node:hover { background: #2a2d2e; }
