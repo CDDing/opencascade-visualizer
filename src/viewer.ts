@@ -1,13 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-
-// Import the type only — actual ShapeMeshes comes from mesh-builder.ts at runtime
-export interface ShapeMeshes {
-  faceMeshes: Map<number, THREE.Mesh>
-  edgeLines: Map<number, THREE.LineSegments>
-  vertexPoints: Map<number, THREE.Points>
-  group: THREE.Group
-}
+import type { ShapeMeshes } from './mesh-builder'
 
 export type SelectionCallback = (shapeIndex: number | null) => void
 
