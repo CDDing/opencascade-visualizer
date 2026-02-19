@@ -73,6 +73,7 @@ export class Viewer {
 
     // Events
     window.addEventListener('resize', () => this.onResize())
+    container.addEventListener('contextmenu', (e) => e.preventDefault())
     container.addEventListener('click', (e) => this.onClick(e))
     window.addEventListener('keydown', (e) => this.keysPressed.add(e.key.toLowerCase()))
     window.addEventListener('keyup', (e) => this.keysPressed.delete(e.key.toLowerCase()))
