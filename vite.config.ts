@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 
 export default defineConfig({
+  base: '/opencascade-visualizer/',
   assetsInclude: ['**/*.wasm'],
   optimizeDeps: {
     exclude: ['opencascade.js']
